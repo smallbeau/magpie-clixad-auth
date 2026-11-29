@@ -129,9 +129,9 @@ export const ClixadAuthPlugin = async ({ client }) => ({
             m.id,
             {
               id: m.id,
-              name: m.name ?? m.id,
+              name: m.label ?? m.id,
               tool_call: true,
-              limit: { context: m.context_window ?? 200000, output: m.max_output_tokens ?? 32000 },
+              limit: { context: m.context_window ?? 200000, output: 32000 },
             },
           ]),
         )
