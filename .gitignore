@@ -1,0 +1,3 @@
+.checkin-state/
+node_modules/
+*.log

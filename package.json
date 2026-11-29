@@ -8,6 +8,8 @@
   "files": [
     "index.mjs",
     "service.mjs",
+    "survey.mjs",
+    "runner.mjs",
     "README.md",
     "ui"
   ],

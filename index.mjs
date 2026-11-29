@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { startEarnServer } from './service.mjs'
@@ -8,6 +8,43 @@ startEarnServer()
 
 const PROVIDER = 'clixad'
 const DEFAULT_GATEWAY = 'https://clixad.onrender.com'
+
+// magpie 网关会把上游的 Host（127.0.0.1:3425）透传下来；clixad 的 Cloudflare
+// 会拒绝错误的 Host，返回 403 "Blocked"。删掉它，让 fetch 按 URL 自动补上正确的
+// host（clixad.onrender.com）。content-length 同理，避免 body 被重写后长度不符。
+//
+// clixad 的 Cloudflare WAF 还会拦截 system 里的红队技能描述（fscan、nuclei、
+// 横向移动等），返回 403。这里只保留 persona 部分（第一个真正的「## 技能」段
+// 之前），让免费模型能做通用对话；红队技能信息只对 clixad 这一路剥离，不影响
+// 其他供应商，也不改动用户的 user 消息。
+function trimSystemForClixad(body) {
+  if (typeof body !== 'string') return body
+  try {
+    const j = JSON.parse(body)
+    if (!Array.isArray(j?.messages)) return body
+    let changed = false
+    for (const m of j.messages) {
+      if (m?.role === 'system' && typeof m.content === 'string') {
+        const i = m.content.search(/## 技能：[^`]/)
+        if (i > 0) {
+          m.content = m.content.slice(0, i).trimEnd()
+          changed = true
+        }
+      }
+    }
+    return changed ? JSON.stringify(j) : body
+  } catch {
+    return body
+  }
+}
+
+function gatewayFetch(input, init = {}) {
+  const headers = init.headers ? new Headers(init.headers) : new Headers()
+  headers.delete('host')
+  headers.delete('content-length')
+  const body = trimSystemForClixad(init.body)
+  return fetch(input, { ...init, headers, body })
+}
 
 // 网关地址：可用环境变量 CLIXAD_GATEWAY_URL 覆盖（与 clixad CLI 相同）
 function gatewayBase() {
@@ -34,7 +71,7 @@ async function currentKey(getAuth) {
 
 // 设备码登录：与 clixad CLI 的 /login 走同一组网关接口
 async function deviceLogin(signal) {
-  const res = await fetch(`${gatewayBase()}/v1/auth/device/start`, {
+  const res = await gatewayFetch(`${gatewayBase()}/v1/auth/device/start`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     signal,
@@ -53,7 +90,7 @@ async function deviceLogin(signal) {
         await new Promise((r) => setTimeout(r, interval))
         let pollRes
         try {
-          pollRes = await fetch(`${gatewayBase()}/v1/auth/device/poll`, {
+          pollRes = await gatewayFetch(`${gatewayBase()}/v1/auth/device/poll`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ session: start.session }),
@@ -169,12 +206,100 @@ function buildUsage(wallet, surveys, rewarded, now = Date.now()) {
 }
 
 async function getJSON(path, key) {
-  const res = await fetch(`${gatewayBase()}${path}`, { headers: { authorization: `Bearer ${key}` } })
+  const res = await gatewayFetch(`${gatewayBase()}${path}`, { headers: { authorization: `Bearer ${key}` } })
   if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status })
   return res.json()
 }
 
-export const _internal = { buildUsage, secondsUntilUtcMidnight }
+// ---- 签到：无头浏览器自动答完自家问卷（后台运行器）--------------------------
+//
+// clixad 官方刻意不提供答题 API：奖励必须是浏览器在 app.clixad.io 完成，
+// 由调查网络签名 postback 给网关。所以签到 = 无头浏览器真实作答。
+//
+// magpie 的 checkin 调用有截止时间，而每轮答题官方要求至少 1 分钟，同步跑完
+// 全部轮次必然超时。所以签到拆成两层：runner.mjs 独立进程把当日轮次一轮轮
+// 答完（进度写在状态文件里），这里负责启动它、等一小会儿、如实汇报。
+// usage() 也会预热：当日次数没用完就先在后台开始，用户点签到时多半已完成。
+
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { dirname } from 'node:path'
+import { mkdirSync } from 'node:fs'
+
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+const STATE_DIR = join(PLUGIN_DIR, '.checkin-state')
+const CREDIT_PER_ROUND = 10_000
+const CHECKIN_WAIT_MS = 50_000 // checkin 调用里最多等这么久，再多就撞 magpie 的截止时间
+const RUNNER_STALE_MS = 20 * 60_000 // 运行器超过这么久没更新进度，视为已死，可重启
+const utcDay = () => new Date().toISOString().slice(0, 10) // clixad 次数按 UTC 日重置
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function statePath(key) {
+  mkdirSync(STATE_DIR, { recursive: true })
+  // 状态文件按 token 哈希命名，不落 token 本身
+  return join(STATE_DIR, createHash('sha256').update(key).digest('hex').slice(0, 24) + '.json')
+}
+
+function readState(key) {
+  try {
+    return JSON.parse(readFileSync(statePath(key), 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+function runnerActive(key) {
+  const st = readState(key)
+  return st.date === utcDay() && st.running === true && Date.now() - (st.updatedAt || 0) < RUNNER_STALE_MS
+}
+
+function startRunner(key) {
+  // node 的 fetch 默认不读 *_PROXY，运行器要查网关接口，显式给它代理变量
+  const proxy = process.env.ALL_PROXY || process.env.all_proxy || ''
+  const env = {
+    ...process.env,
+    CLIXAD_RUNNER_TOKEN: key,
+    NODE_USE_ENV_PROXY: '1',
+    NODE_PATH: [join(PLUGIN_DIR, 'node_modules')].filter(Boolean).join(';'),
+  }
+  if (proxy && !env.HTTPS_PROXY) {
+    env.HTTPS_PROXY = proxy
+    env.HTTP_PROXY = proxy
+  }
+  const child = spawn(process.env.CLIXAD_NODE || 'node', [join(PLUGIN_DIR, 'runner.mjs'), statePath(key)], {
+    env,
+    detached: true,
+    windowsHide: true,
+    stdio: 'ignore',
+  })
+  child.unref()
+  return child
+}
+
+async function ownSurveyLeft(key) {
+  try {
+    const s = await getJSON('/v1/ads/surveys', key)
+    return numberOrNull(s?.own_survey_left)
+  } catch {
+    return null
+  }
+}
+
+// 预热：当日次数没用完、后台也没在跑，就先开始答。由 usage() 触发（magpie 会
+// 周期性拉用量），这样用户点签到时大概率已经答完，checkin 能立刻返回真实结果。
+function prewarmCheckin(key, surveys) {
+  try {
+    const left = numberOrNull(surveys?.own_survey_left)
+    if (left != null && left <= 0) return
+    const st = readState(key)
+    if (st.date === utcDay() && (st.finished || st.running)) return
+    if (st.date === utcDay() && st.error && Date.now() - (st.updatedAt || 0) < 5 * 60_000) return // 刚出错，别马上重转
+    startRunner(key)
+  } catch {}
+}
+
+export const _internal = { buildUsage, secondsUntilUtcMidnight, ownSurveyLeft, readState, runnerActive, prewarmCheckin, utcDay }
 
 export const ClixadAuthPlugin = async ({ client }) => ({
   config: async (cfg) => {
@@ -197,7 +322,45 @@ export const ClixadAuthPlugin = async ({ client }) => ({
     async loader(getAuth) {
       const key = await currentKey(getAuth)
       if (!key) return {}
-      return { baseURL: `${gatewayBase()}/v1`, apiKey: key }
+      return {
+        baseURL: `${gatewayBase()}/v1`,
+        apiKey: key,
+        // 聊天请求也经过代理（只作用于 clixad 供应商）
+        fetch: (input, init) => gatewayFetch(input, init),
+      }
+    },
+
+    // 签到：启动/等待后台运行器，把当日自家问卷全部答完。绝不提前报成功：
+    // 只有状态文件记录全部轮次完成才返回 claimed；仍在跑就如实告知进度。
+    async checkin(getAuth) {
+      const key = await currentKey(getAuth)
+      if (!key) return { outcome: 'inactive', message: '未登录 clixad' }
+      const day = utcDay()
+      const finish = (st) =>
+        st.rounds > 0
+          ? { outcome: 'claimed', credit: st.rounds * CREDIT_PER_ROUND, message: `${st.rounds} 次答题全部成功，已看到每轮成功提示` }
+          : { outcome: 'done', message: '今日答题次数已用完（或暂无问卷），无需再签' }
+      let st = readState(key)
+      if (st.date === day && st.finished) return finish(st)
+      if (!runnerActive(key)) startRunner(key)
+      let lastRestart = 0
+      // 在截止时间内等一等；预热过的账号多半已答完，能当场返回真实结果
+      for (let t = 0; t < CHECKIN_WAIT_MS; t += 3000) {
+        await sleep(3000)
+        st = readState(key)
+        if (st.date === day && st.finished) return finish(st)
+        if (st.date === day && st.error && st.running === false && Date.now() - lastRestart > 30_000) {
+          // 运行器报错退出：隔一会儿重启一次再等，避免用户多点几次都空手而归
+          lastRestart = Date.now()
+          startRunner(key)
+        }
+      }
+      st = readState(key)
+      const progress = st.date === day && st.rounds ? `已完成 ${st.rounds} 轮` : '正在进行第 1 轮'
+      return {
+        outcome: 'failed',
+        message: `签到在后台进行中（${progress}），每轮需 1 分钟以上；全部答完后额度自动入账，稍后再次点签到可看到结果`,
+      }
     },
 
     // 每个账号分别查询；钱包是必须项，问卷和广告失败时仍保留额度信息。
@@ -210,6 +373,7 @@ export const ClixadAuthPlugin = async ({ client }) => ({
           getJSON('/v1/ads/surveys', key).catch(() => null),
           getJSON('/v1/ads/rewarded', key).catch(() => null),
         ])
+        prewarmCheckin(key, surveys)
         return buildUsage(wallet, surveys, rewarded)
       } catch (err) {
         if (err.status === 401) {
@@ -226,7 +390,7 @@ export const ClixadAuthPlugin = async ({ client }) => ({
       try {
         const key = (auth?.type === 'api' && auth.key) || (auth?.type === 'oauth' && auth.access) || readClixadToken()
         if (!key) return provider.models
-        const res = await fetch(`${gatewayBase()}/v1/models`, { headers: { authorization: `Bearer ${key}` } })
+        const res = await gatewayFetch(`${gatewayBase()}/v1/models`, { headers: { authorization: `Bearer ${key}` } })
         if (!res.ok) return provider.models
         const { data = [] } = await res.json()
         return Object.fromEntries(

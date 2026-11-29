@@ -56,6 +56,7 @@ export function createEarnServer({ open = openEarnPage } = {}) {
 export function startEarnServer(port = EARN_PORT) {
   const server = createEarnServer()
   server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') return // 同一端口已有另一个插件实例在服务，静默跳过
     console.error(`[clixad] 答题入口服务未能监听 ${port}: ${err.code || err.message}`)
   })
   server.listen(port, '127.0.0.1', () => {
