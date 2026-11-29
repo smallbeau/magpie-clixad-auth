@@ -1,14 +1,19 @@
 {
   "name": "magpie-clixad-auth",
-  "version": "0.1.0",
-  "description": "Clixad (free AI coding gateway) provider plugin for magpie, also usable by other OpenCode-compatible agents",
+  "version": "0.3.0",
+  "description": "Clixad provider plugin for magpie: auth, models, live free credits and an advanced-panel survey entry",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
   "files": [
     "index.mjs",
-    "README.md"
+    "service.mjs",
+    "README.md",
+    "ui"
   ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "keywords": [
     "opencode",
     "opencode-plugin",
@@ -21,6 +26,12 @@
   },
   "license": "MIT",
   "magpie": {
-    "maxConcurrency": 4
+    "maxConcurrency": 4,
+    "panels": [
+      {
+        "slot": "provider",
+        "file": "ui/earn.html"
+      }
+    ]
   }
 }
